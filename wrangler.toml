@@ -1,0 +1,22 @@
+name = "cron_boring"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["40 0/2 * * *", "45 0 * * *"]
+
+[[d1_databases]]
+binding = "WECHAT_TOKEN_DB"
+database_name = "wechat-token-db"
+database_id = "b3ecbd23-bbbe-4d1a-83e0-59759ae4e243"
+
+[build]
+command = "cargo install -q worker-build && worker-build --release"
+
+[placement]
+mode = "smart"
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
