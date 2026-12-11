@@ -13,7 +13,7 @@ const GDT_API: &str = "https://api.e.qq.com/v3.0";
 
 const CRON_LUNAR_BIRTHDAY: &str = "45 0 * * *";
 const CRON_WECHAT_TOKEN: &str = "40 0/2 * * *";
-const CRON_GDT_ADVERTISER: &str = "45 8 * * *";
+const CRON_GDT_ADVERTISER: &str = "5 9 * * *";
 
 const BATCH_SIZE: usize = 200;
 const PAGE_SIZE: &str = "100";
@@ -179,7 +179,7 @@ struct GdtCursor {
     cursor: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 struct GdtAgency {
     account_id: Option<i64>,
 }
@@ -263,6 +263,7 @@ async fn gdt_get<T: DeserializeOwned>(
 
 async fn gdt_advertiser(env: Env) -> Result<()> {
     let token = en_var(&env, "GDT_ACCESS_TOKEN").await?;
+    console_log!("gdt_access_token loaded successfully");
 
     let client = reqwest::Client::new();
     let agencies: GdtData<GdtAgency> = gdt_get(
@@ -276,6 +277,12 @@ async fn gdt_advertiser(env: Env) -> Result<()> {
         ],
     )
     .await?;
+
+    console_log!(
+        "gdt agencies fetched: count={}, agencies={:?}",
+        agencies.list.as_ref().map_or(0, |l| l.len()),
+        agencies.list
+    );
 
     let db = env.d1(D1_BINDING)?;
     let stmt = db.prepare("INSERT INTO gdt_advertiser (account_id, daily_budget, agency_account_id, system_status) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(account_id) DO UPDATE SET daily_budget = excluded.daily_budget, agency_account_id = excluded.agency_account_id, system_status = excluded.system_status");
