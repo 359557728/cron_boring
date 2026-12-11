@@ -3,7 +3,7 @@ main = "build/worker/shim.mjs"
 compatibility_date = "2026-12-01"
 
 [triggers]
-crons = ["40 0/2 * * *", "45 0 * * *", "55 * * * *"]
+crons = ["40 0/2 * * *", "45 0 * * *", "30 10 * * *"]
 
 [[kv_namespaces]]
 binding = "EMAR_BORING"

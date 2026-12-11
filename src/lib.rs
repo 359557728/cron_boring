@@ -2,6 +2,7 @@ use lunar_lite::{SolarDate, solar_to_lunar};
 use retry::delay::Exponential;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use std::time::Duration;
 use time::OffsetDateTime;
 use time_tz::{ToTimezone, timezones::find_by_name};
 use wasm_bindgen::JsValue;
@@ -13,7 +14,7 @@ const GDT_API: &str = "https://api.e.qq.com/v3.0";
 
 const CRON_LUNAR_BIRTHDAY: &str = "45 0 * * *";
 const CRON_WECHAT_TOKEN: &str = "40 0/2 * * *";
-const CRON_GDT_ADVERTISER: &str = "55 * * * *";
+const CRON_GDT_ADVERTISER: &str = "30 10 * * *";
 
 const BATCH_SIZE: usize = 200;
 const PAGE_SIZE: &str = "100";
@@ -231,7 +232,7 @@ async fn gdt_get<T: DeserializeOwned>(
             .query(&query)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Error::RustError(format!("send request to {path} failed: {e}")))?;
 
         if !res.status().is_success() {
             last = format!(
@@ -265,7 +266,10 @@ async fn gdt_advertiser(env: Env) -> Result<()> {
     let token = en_var(&env, "GDT_ACCESS_TOKEN").await?;
     console_log!("gdt_access_token loaded successfully");
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| Error::RustError(format!("build http client failed: {e}")))?;
     let agencies: GdtData<GdtAgency> = gdt_get(
         &client,
         &token,
@@ -298,16 +302,22 @@ async fn gdt_advertiser(env: Env) -> Result<()> {
     let mut batch = Vec::new();
 
     for agency in agencies.list.unwrap_or_default() {
+        let Some(agency_id) = agency.account_id else {
+            continue;
+        };
         let mut cursor: Option<i64> = None;
         loop {
+            Delay::from(Duration::from_millis(500)).await;
+            console_log!(
+                "fetching advertisers for agency {agency_id}, cursor={:?}",
+                cursor
+            );
             let mut query = vec![
                 ("fields", fields.clone()),
                 ("pagination_mode", "PAGINATION_MODE_CURSOR".to_owned()),
                 ("page_size", PAGE_SIZE.to_owned()),
+                ("agency_id", agency_id.to_string()),
             ];
-            if let Some(id) = agency.account_id {
-                query.push(("agency_id", id.to_string()));
-            }
             if let Some(c) = cursor {
                 query.push(("cursor", c.to_string()));
             }
