@@ -2,7 +2,7 @@ use lunar_lite::{SolarDate, solar_to_lunar};
 use retry::delay::Exponential;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 use time::OffsetDateTime;
 use time_tz::{ToTimezone, timezones::find_by_name};
 use wasm_bindgen::JsValue;
@@ -11,23 +11,32 @@ use worker::*;
 const D1_BINDING: &str = "MARKETING_GDT";
 const KV_BINDING: &str = "EMAR_BORING";
 const GDT_API: &str = "https://api.e.qq.com/v3.0";
-
 const CRON_LUNAR_BIRTHDAY: &str = "45 0 * * *";
 const CRON_WECHAT_TOKEN: &str = "40 0/2 * * *";
 const CRON_GDT_ADVERTISER: &str = "10 11 * * *";
-
 const BATCH_SIZE: usize = 200;
 const PAGE_SIZE: &str = "100";
 const MAX_RETRIES: u32 = 3;
-
+const MIN_INTERVAL_MS: i64 = 100;
 const WECHAT_TOKEN_URL: &str = "https://qyapi.weixin.qq.com/cgi-bin/gettoken";
 const WECHAT_MSG_URL: &str = "https://qyapi.weixin.qq.com/cgi-bin/message/send";
 
-#[derive(Debug, Deserialize)]
-struct WechatApiRes {
-    errcode: i32,
-    errmsg: Option<String>,
-    access_token: Option<String>,
+trait Ctx<T, E> {
+    fn ctx<F: FnOnce(E) -> String>(self, f: F) -> Result<T>;
+}
+
+impl<T, E> Ctx<T, E> for std::result::Result<T, E> {
+    fn ctx<F: FnOnce(E) -> String>(self, f: F) -> Result<T> {
+        self.map_err(|e| Error::RustError(f(e)))
+    }
+}
+
+async fn en_var(env: &Env, name: &str) -> Result<String> {
+    env.kv(KV_BINDING)?
+        .get(name)
+        .text()
+        .await?
+        .ok_or_else(|| Error::RustError(format!("missing {name} in KV {KV_BINDING}")))
 }
 
 #[event(scheduled)]
@@ -46,31 +55,21 @@ async fn run(evt: ScheduledEvent, env: Env) -> Result<()> {
     }
 }
 
-async fn en_var(env: &Env, name: &str) -> Result<String> {
-    env.kv(KV_BINDING)?
-        .get(name)
-        .text()
-        .await?
-        .ok_or_else(|| Error::RustError(format!("missing {name} in KV {KV_BINDING}")))
-}
-
 async fn lunar_birthday(schedule_ms: f64, env: Env) -> Result<()> {
     let local = OffsetDateTime::from_unix_timestamp_nanos((schedule_ms as i64 * 1_000_000).into())
-        .map_err(|e| Error::RustError(format!("invalid scheduled time: {e}")))?
+        .ctx(|e| format!("invalid scheduled time: {e}"))?
         .to_timezone(
             find_by_name("Asia/Shanghai")
                 .into_iter()
                 .next()
                 .ok_or_else(|| Error::RustError("timezone Asia/Shanghai not found".to_string()))?,
         );
-
     let lunar = solar_to_lunar(SolarDate {
         year: local.year(),
         month: local.month() as u8,
         day: local.day() as u8,
     })
-    .map_err(|e| Error::RustError(format!("lunar conversion failed: {e:?}")))?;
-
+    .ctx(|e| format!("lunar conversion failed: {e:?}"))?;
     let content = match (lunar.month, lunar.day) {
         (9, 29) => "老婆的生日",
         (10, 3) => "我的生日",
@@ -84,66 +83,70 @@ async fn lunar_birthday(schedule_ms: f64, env: Env) -> Result<()> {
             return Ok(());
         }
     };
-
     wechat_msg(env, content).await
+}
+
+#[derive(Debug, Deserialize)]
+struct WechatApiRes {
+    errcode: i32,
+    errmsg: Option<String>,
+    access_token: Option<String>,
+}
+
+impl WechatApiRes {
+    fn check(self, what: &str) -> Result<Self> {
+        if self.errcode == 0 {
+            Ok(self)
+        } else {
+            Err(Error::RustError(format!(
+                "{what} failed: {:?}",
+                self.errmsg
+            )))
+        }
+    }
 }
 
 async fn wechat_token(env: Env) -> Result<()> {
     let db = env.d1(D1_BINDING)?;
-    let client = reqwest::Client::new();
     let corp_id = en_var(&env, "CORP_ID").await?;
     let corp_secret = en_var(&env, "CORP_SECRET").await?;
-
-    let res: WechatApiRes = client
+    let res: WechatApiRes = reqwest::Client::new()
         .get(WECHAT_TOKEN_URL)
         .query(&[("corpid", &corp_id), ("corpsecret", &corp_secret)])
         .send()
         .await
-        .map_err(|e: reqwest::Error| Error::RustError(e.to_string()))?
+        .ctx(|e| format!("wechat token request failed: {e:?}"))?
         .json()
         .await
-        .map_err(|e: reqwest::Error| Error::RustError(e.to_string()))?;
-
-    if res.errcode != 0 {
-        return Err(Error::RustError(format!(
-            "wechat token error: {:?}",
-            res.errmsg
-        )));
-    }
-
+        .ctx(|e| format!("wechat token parse failed: {e:?}"))?;
+    let res = res.check("wechat token")?;
     let token = res
         .access_token
         .ok_or_else(|| Error::RustError("missing access token".to_string()))?;
     let key = format!("wx_corp_{corp_id}");
-
     db.prepare("INSERT OR REPLACE INTO wechat_tokens (corp_id, token) VALUES (?1, ?2)")
         .bind_refs([&D1Type::Text(&key), &D1Type::Text(&token)])?
         .run()
         .await?;
-
     console_log!("refreshed token for {corp_id}");
     Ok(())
 }
 
 async fn wechat_msg(env: Env, content: &str) -> Result<()> {
     let db = env.d1(D1_BINDING)?;
-    let corp_id = en_var(&env, "CORP_ID").await?;
-    let key = format!("wx_corp_{corp_id}");
+    let key = format!("wx_corp_{}", en_var(&env, "CORP_ID").await?);
     let to_user = en_var(&env, "TO_USER").await?;
     let agent_id: i32 = en_var(&env, "AGENT_ID")
         .await?
         .parse::<i32>()
-        .map_err(|e: std::num::ParseIntError| Error::RustError(e.to_string()))?;
-
+        .ctx(|e| e.to_string())?;
     let token: String = db
         .prepare("SELECT token FROM wechat_tokens WHERE corp_id = ?1")
         .bind_refs([&D1Type::Text(&key)])?
         .first::<String>(Some("token"))
         .await?
         .ok_or_else(|| Error::RustError(format!("no token in D1 for {key}")))?;
-
-    let client = reqwest::Client::new();
-    let res = client
+    let parsed: WechatApiRes = reqwest::Client::new()
         .post(WECHAT_MSG_URL)
         .query(&[("access_token", &token)])
         .json(&serde_json::json!({
@@ -155,21 +158,11 @@ async fn wechat_msg(env: Env, content: &str) -> Result<()> {
         }))
         .send()
         .await
-        .map_err(|e: reqwest::Error| {
-            Error::RustError(format!("wechat message request failed: {e}"))
-        })?;
-
-    let parsed: WechatApiRes = res.json().await.map_err(|e: reqwest::Error| {
-        Error::RustError(format!("wechat message parse failed: {e}"))
-    })?;
-
-    if parsed.errcode != 0 {
-        return Err(Error::RustError(format!(
-            "wechat message api error: {:?}",
-            parsed.errmsg
-        )));
-    }
-
+        .ctx(|e| format!("wechat message request failed: {e:?}"))?
+        .json()
+        .await
+        .ctx(|e| format!("wechat message parse failed: {e:?}"))?;
+    let parsed = parsed.check("wechat message api")?;
     console_log!("wechat message result: {parsed:?}");
     Ok(())
 }
@@ -180,12 +173,12 @@ struct GdtCursor {
     cursor: Option<i64>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Default)]
 struct GdtAgency {
     account_id: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct GdtAdv {
     account_id: Option<i64>,
     daily_budget: Option<i64>,
@@ -203,93 +196,131 @@ struct GdtRes<T> {
 
 #[derive(Deserialize)]
 struct GdtData<T> {
-    list: Option<Vec<T>>,
+    #[serde(default)]
+    list: Vec<T>,
     cursor_page_info: Option<GdtCursor>,
+}
+
+#[derive(Default)]
+struct RateLimiter(Cell<i64>);
+
+impl RateLimiter {
+    async fn wait(&self) {
+        let now = Date::now().as_millis() as i64;
+        let wait = (self.0.get() + MIN_INTERVAL_MS - now).max(0);
+        self.0.set(now + wait);
+        if wait > 0 {
+            Delay::from(Duration::from_millis(wait as u64)).await;
+        }
+    }
+}
+
+async fn gdt_attempt<T: DeserializeOwned>(
+    client: &reqwest::Client,
+    limiter: &RateLimiter,
+    token: &str,
+    path: &str,
+    base: &[(&'static str, String)],
+) -> std::result::Result<T, String> {
+    let mut buf = [0u8; 16];
+    getrandom::fill(&mut buf).map_err(|e| format!("nonce failed: {e:?}"))?;
+    let now = Date::now().as_millis();
+    let mut query = vec![
+        ("access_token", token.to_owned()),
+        ("timestamp", (now / 1000).to_string()),
+        ("nonce", format!("{:032x}", u128::from_be_bytes(buf))),
+    ];
+    query.extend(base.iter().cloned());
+    limiter.wait().await;
+    let res = client
+        .get(format!("{GDT_API}{path}"))
+        .query(&query)
+        .send()
+        .await
+        .map_err(|e| format!("send request to {path} failed: {e:?}"))?;
+    if !res.status().is_success() {
+        return Err(format!(
+            "http {}: {}",
+            res.status(),
+            res.text().await.unwrap_or_default()
+        ));
+    }
+    let data: GdtRes<T> = res
+        .json()
+        .await
+        .map_err(|e| format!("parse response from {path} failed: {e:?}"))?;
+    if data.code.unwrap_or(-1) == 0 {
+        return Ok(data.data);
+    }
+    let msg = [data.message, data.message_cn]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Err(format!("code {:?}: {msg}", data.code.unwrap_or(-1)))
 }
 
 async fn gdt_get<T: DeserializeOwned>(
     client: &reqwest::Client,
+    limiter: &RateLimiter,
     token: &str,
     path: &str,
-    base: Vec<(&'static str, String)>,
+    base: &[(&'static str, String)],
 ) -> Result<T> {
-    let mut delays = Exponential::from_millis(1000).take(2);
+    let mut delays = Exponential::from_millis(1000).take((MAX_RETRIES - 1) as usize);
     let mut last = String::new();
-
-    for _ in 0..MAX_RETRIES {
-        let mut buf = [0u8; 16];
-        getrandom::fill(&mut buf).map_err(|e| e.to_string())?;
-        let now = Date::now().as_millis();
-        let mut query = vec![
-            ("access_token", token.to_owned()),
-            ("timestamp", (now / 1000).to_string()),
-            ("nonce", format!("{:032x}", u128::from_be_bytes(buf))),
-        ];
-        query.extend(base.iter().cloned());
-
-        let res = client
-            .get(format!("{GDT_API}{path}"))
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| Error::RustError(format!("send request to {path} failed: {e}")))?;
-
-        if !res.status().is_success() {
-            last = format!(
-                "http {}: {}",
-                res.status(),
-                res.text().await.unwrap_or_default()
-            );
-        } else {
-            let data: GdtRes<T> = res.json().await.map_err(|e| e.to_string())?;
-            if data.code.unwrap_or(-1) == 0 {
-                return Ok(data.data);
-            }
-            let msg = [data.message, data.message_cn]
-                .into_iter()
-                .flatten()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            last = format!("code {:?}: {msg}", data.code.unwrap_or(-1));
+    for attempt in 0..MAX_RETRIES {
+        match gdt_attempt(client, limiter, token, path, base).await {
+            Ok(data) => return Ok(data),
+            Err(e) => last = e,
         }
-
-        if let Some(delay) = delays.next() {
-            Delay::from(delay).await;
+        if attempt + 1 < MAX_RETRIES {
+            if let Some(delay) = delays.next() {
+                Delay::from(delay).await;
+            }
         }
     }
-
     Err(Error::RustError(format!("gdt api failed: {last}")))
+}
+
+fn js_num(v: Option<i64>) -> JsValue {
+    v.map_or(JsValue::NULL, |n| JsValue::from_f64(n as f64))
+}
+
+async fn flush(db: &D1Database, batch: &mut Vec<D1PreparedStatement>) -> Result<()> {
+    if !batch.is_empty() {
+        db.batch(std::mem::take(batch)).await?;
+    }
+    Ok(())
 }
 
 async fn gdt_advertiser(env: Env) -> Result<()> {
     let token = en_var(&env, "GDT_ACCESS_TOKEN").await?;
     console_log!("gdt_access_token loaded successfully");
-
     let client = reqwest::Client::builder()
         .build()
-        .map_err(|e| Error::RustError(format!("build http client failed: {e}")))?;
+        .ctx(|e| format!("build http client failed: {e:?}"))?;
+    let limiter = RateLimiter::default();
     let agencies: GdtData<GdtAgency> = gdt_get(
         &client,
+        &limiter,
         &token,
         "/agency/get",
-        vec![
+        &[
             ("fields", serde_json::json!(["account_id"]).to_string()),
             ("page", "1".to_owned()),
             ("page_size", PAGE_SIZE.to_owned()),
         ],
     )
     .await?;
-
     console_log!(
         "gdt agencies fetched: count={}, agencies={:?}",
-        agencies.list.as_ref().map_or(0, |l| l.len()),
+        agencies.list.len(),
         agencies.list
     );
-
     let db = env.d1(D1_BINDING)?;
     let stmt = db.prepare("INSERT INTO gdt_advertiser (account_id, daily_budget, agency_account_id, system_status) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(account_id) DO UPDATE SET daily_budget = excluded.daily_budget, agency_account_id = excluded.agency_account_id, system_status = excluded.system_status");
-
     let fields = serde_json::json!([
         "account_id",
         "daily_budget",
@@ -299,56 +330,52 @@ async fn gdt_advertiser(env: Env) -> Result<()> {
     .to_string();
     let mut total = 0usize;
     let mut batch = Vec::new();
-
-    for agency in agencies.list.unwrap_or_default() {
-        let Some(agency_id) = agency.account_id else {
-            continue;
-        };
+    for agency_id in agencies.list.into_iter().filter_map(|a| a.account_id) {
         let mut cursor: Option<i64> = None;
         loop {
-            Delay::from(Duration::from_millis(500)).await;
-            console_log!(
-                "fetching advertisers for agency {agency_id}, cursor={:?}",
-                cursor
-            );
+            console_log!("fetching advertisers for agency {agency_id}, cursor={cursor:?}");
             let mut query = vec![
                 ("fields", fields.clone()),
                 ("pagination_mode", "PAGINATION_MODE_CURSOR".to_owned()),
                 ("page_size", PAGE_SIZE.to_owned()),
                 ("agency_id", agency_id.to_string()),
             ];
-            if let Some(c) = cursor {
-                query.push(("cursor", c.to_string()));
-            }
-
-            let page: GdtData<GdtAdv> = gdt_get(&client, &token, "/advertiser/get", query).await?;
-
-            for r in page.list.unwrap_or_default() {
+            query.extend(cursor.map(|c| ("cursor", c.to_string())));
+            let page: GdtData<GdtAdv> =
+                match gdt_get(&client, &limiter, &token, "/advertiser/get", &query).await {
+                    Ok(page) => page,
+                    Err(e) => {
+                        console_error!(
+                            "advertiser/get failed agency={agency_id} cursor={cursor:?}: {e:?}"
+                        );
+                        break;
+                    }
+                };
+            for r in page.list {
                 if let Some(id) = r.account_id {
-                    let values: Vec<JsValue> = vec![
+                    let values = vec![
                         JsValue::from_f64(id as f64),
-                        JsValue::from_f64(r.daily_budget.unwrap_or(0) as f64),
-                        JsValue::from_f64(r.agency_account_id.unwrap_or(0) as f64),
+                        js_num(r.daily_budget),
+                        js_num(r.agency_account_id),
                         JsValue::from_str(r.system_status.as_deref().unwrap_or("")),
                     ];
                     batch.push(stmt.clone().bind(&values)?);
                     total += 1;
                     if batch.len() == BATCH_SIZE {
-                        db.batch(std::mem::take(&mut batch)).await?;
+                        flush(&db, &mut batch).await?;
                     }
                 }
             }
-
-            match page.cursor_page_info {
-                Some(c) if c.has_more => cursor = c.cursor,
-                _ => break,
+            cursor = page
+                .cursor_page_info
+                .filter(|c| c.has_more)
+                .and_then(|c| c.cursor);
+            if cursor.is_none() {
+                break;
             }
         }
     }
-
-    if !batch.is_empty() {
-        db.batch(batch).await?;
-    }
+    flush(&db, &mut batch).await?;
     console_log!("synced {total} advertisers");
     Ok(())
 }
