@@ -13,7 +13,7 @@ const GDT_API: &str = "https://api.e.qq.com/v3.0";
 
 const CRON_LUNAR_BIRTHDAY: &str = "45 0 * * *";
 const CRON_WECHAT_TOKEN: &str = "40 0/2 * * *";
-const CRON_GDT_ADVERTISER: &str = "25 8 * * *";
+const CRON_GDT_ADVERTISER: &str = "45 8 * * *";
 
 const BATCH_SIZE: usize = 200;
 const PAGE_SIZE: &str = "100";
