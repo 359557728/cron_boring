@@ -13,7 +13,7 @@ const GDT_API: &str = "https://api.e.qq.com/v3.0";
 
 const CRON_LUNAR_BIRTHDAY: &str = "45 0 * * *";
 const CRON_WECHAT_TOKEN: &str = "40 0/2 * * *";
-const CRON_GDT_ADVERTISER: &str = "40 9 * * *";
+const CRON_GDT_ADVERTISER: &str = "55 * * * *";
 
 const BATCH_SIZE: usize = 200;
 const PAGE_SIZE: &str = "100";
@@ -261,7 +261,85 @@ async fn gdt_get<T: DeserializeOwned>(
     Err(Error::RustError(format!("gdt api failed: {last}")))
 }
 
-async fn gdt_advertiser(_env: Env) -> Result<()> {
-    console_log!("gdt_advertiser cron fired");
+async fn gdt_advertiser(env: Env) -> Result<()> {
+    let token = en_var(&env, "GDT_ACCESS_TOKEN").await?;
+    console_log!("gdt_access_token loaded successfully");
+
+    let client = reqwest::Client::new();
+    let agencies: GdtData<GdtAgency> = gdt_get(
+        &client,
+        &token,
+        "/agency/get",
+        vec![
+            ("fields", serde_json::json!(["account_id"]).to_string()),
+            ("page", "1".to_owned()),
+            ("page_size", PAGE_SIZE.to_owned()),
+        ],
+    )
+    .await?;
+
+    console_log!(
+        "gdt agencies fetched: count={}, agencies={:?}",
+        agencies.list.as_ref().map_or(0, |l| l.len()),
+        agencies.list
+    );
+
+    let db = env.d1(D1_BINDING)?;
+    let stmt = db.prepare("INSERT INTO gdt_advertiser (account_id, daily_budget, agency_account_id, system_status) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(account_id) DO UPDATE SET daily_budget = excluded.daily_budget, agency_account_id = excluded.agency_account_id, system_status = excluded.system_status");
+
+    let fields = serde_json::json!([
+        "account_id",
+        "daily_budget",
+        "agency_account_id",
+        "system_status"
+    ])
+    .to_string();
+    let mut total = 0usize;
+    let mut batch = Vec::new();
+
+    for agency in agencies.list.unwrap_or_default() {
+        let mut cursor: Option<i64> = None;
+        loop {
+            let mut query = vec![
+                ("fields", fields.clone()),
+                ("pagination_mode", "PAGINATION_MODE_CURSOR".to_owned()),
+                ("page_size", PAGE_SIZE.to_owned()),
+            ];
+            if let Some(id) = agency.account_id {
+                query.push(("agency_id", id.to_string()));
+            }
+            if let Some(c) = cursor {
+                query.push(("cursor", c.to_string()));
+            }
+
+            let page: GdtData<GdtAdv> = gdt_get(&client, &token, "/advertiser/get", query).await?;
+
+            for r in page.list.unwrap_or_default() {
+                if let Some(id) = r.account_id {
+                    let values: Vec<JsValue> = vec![
+                        JsValue::from_f64(id as f64),
+                        JsValue::from_f64(r.daily_budget.unwrap_or(0) as f64),
+                        JsValue::from_f64(r.agency_account_id.unwrap_or(0) as f64),
+                        JsValue::from_str(r.system_status.as_deref().unwrap_or("")),
+                    ];
+                    batch.push(stmt.clone().bind(&values)?);
+                    total += 1;
+                    if batch.len() == BATCH_SIZE {
+                        db.batch(std::mem::take(&mut batch)).await?;
+                    }
+                }
+            }
+
+            match page.cursor_page_info {
+                Some(c) if c.has_more => cursor = c.cursor,
+                _ => break,
+            }
+        }
+    }
+
+    if !batch.is_empty() {
+        db.batch(batch).await?;
+    }
+    console_log!("synced {total} advertisers");
     Ok(())
 }
