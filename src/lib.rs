@@ -8,7 +8,7 @@ pub(crate) const D1_BINDING: &str = "MARKETING_GDT";
 const KV_BINDING: &str = "EMAR_BORING";
 const CRON_LUNAR_BIRTHDAY: &str = "45 0 * * *";
 const CRON_WECHAT_TOKEN: &str = "40 0/2 * * *";
-const CRON_GDT_ADVERTISER: &str = "55 * * * *";
+const CRON_GDT_ADVERTISER: &str = "10 * * * *";
 
 pub(crate) trait Ctx<T, E> {
     fn ctx(self, what: &str) -> Result<T>;
