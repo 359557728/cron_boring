@@ -14,7 +14,7 @@ const GDT_API: &str = "https://api.e.qq.com/v3.0";
 
 const CRON_LUNAR_BIRTHDAY: &str = "45 0 * * *";
 const CRON_WECHAT_TOKEN: &str = "40 0/2 * * *";
-const CRON_GDT_ADVERTISER: &str = "0 11 * * *";
+const CRON_GDT_ADVERTISER: &str = "10 11 * * *";
 
 const BATCH_SIZE: usize = 200;
 const PAGE_SIZE: &str = "100";
@@ -267,7 +267,6 @@ async fn gdt_advertiser(env: Env) -> Result<()> {
     console_log!("gdt_access_token loaded successfully");
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| Error::RustError(format!("build http client failed: {e}")))?;
     let agencies: GdtData<GdtAgency> = gdt_get(
