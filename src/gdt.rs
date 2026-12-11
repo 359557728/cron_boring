@@ -19,7 +19,6 @@ const ADV_FIELDS: &[&str] = &[
 ];
 const MAX_RETRIES: u32 = 3;
 const MIN_INTERVAL_MS: i64 = 100;
-const SQL_ADV_TABLE: &str = "CREATE TABLE IF NOT EXISTS gdt_advertiser (account_id INTEGER PRIMARY KEY, daily_budget INTEGER, agency_account_id INTEGER, system_status TEXT)";
 const SQL_ADV_UPSERT: &str = "INSERT INTO gdt_advertiser (account_id, daily_budget, agency_account_id, system_status) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(account_id) DO UPDATE SET daily_budget = excluded.daily_budget, agency_account_id = excluded.agency_account_id, system_status = excluded.system_status";
 
 fn fields_json(fields: &[&str]) -> String {
@@ -261,7 +260,6 @@ pub(crate) async fn gdt_advertiser(env: Env) -> Result<()> {
         agencies.list
     );
     let db = env.d1(D1_BINDING)?;
-    db.prepare(SQL_ADV_TABLE).run().await?;
     let stmt = db.prepare(SQL_ADV_UPSERT);
     let mut sync = AdvertiserSync::new(&gdt, &db, &stmt);
     for agency_id in agencies.list.into_iter().filter_map(|a| a.account_id) {
