@@ -7,13 +7,13 @@ use time_tz::{ToTimezone, timezones::find_by_name};
 use wasm_bindgen::JsValue;
 use worker::*;
 
-const D1_BINDING: &str = "WECHAT_TOKEN_DB";
+const D1_BINDING: &str = "MARKETING_GDT";
 const KV_BINDING: &str = "EMAR_BORING";
 const GDT_API: &str = "https://api.e.qq.com/v3.0";
 
 const CRON_LUNAR_BIRTHDAY: &str = "45 0 * * *";
 const CRON_WECHAT_TOKEN: &str = "40 0/2 * * *";
-const CRON_GDT_ADVERTISER: &str = "40 7 * * *";
+const CRON_GDT_ADVERTISER: &str = "25 8 * * *";
 
 const BATCH_SIZE: usize = 200;
 const PAGE_SIZE: &str = "100";
@@ -45,11 +45,12 @@ async fn run(evt: ScheduledEvent, env: Env) -> Result<()> {
     }
 }
 
-async fn secret(env: &Env, name: &str) -> Result<String> {
-    let s = env
-        .secret(name)
-        .map_err(|e| Error::RustError(e.to_string()))?;
-    Ok(s.to_string())
+async fn en_var(env: &Env, name: &str) -> Result<String> {
+    env.kv(KV_BINDING)?
+        .get(name)
+        .text()
+        .await?
+        .ok_or_else(|| Error::RustError(format!("missing {name} in KV {KV_BINDING}")))
 }
 
 async fn lunar_birthday(schedule_ms: f64, env: Env) -> Result<()> {
@@ -89,8 +90,8 @@ async fn lunar_birthday(schedule_ms: f64, env: Env) -> Result<()> {
 async fn wechat_token(env: Env) -> Result<()> {
     let db = env.d1(D1_BINDING)?;
     let client = reqwest::Client::new();
-    let corp_id = secret(&env, "CORP_ID").await?;
-    let corp_secret = secret(&env, "CORP_SECRET").await?;
+    let corp_id = en_var(&env, "CORP_ID").await?;
+    let corp_secret = en_var(&env, "CORP_SECRET").await?;
 
     let res: WechatApiRes = client
         .get(WECHAT_TOKEN_URL)
@@ -125,10 +126,10 @@ async fn wechat_token(env: Env) -> Result<()> {
 
 async fn wechat_msg(env: Env, content: &str) -> Result<()> {
     let db = env.d1(D1_BINDING)?;
-    let corp_id = secret(&env, "CORP_ID").await?;
+    let corp_id = en_var(&env, "CORP_ID").await?;
     let key = format!("wx_corp_{corp_id}");
-    let to_user = secret(&env, "TO_USER").await?;
-    let agent_id: i32 = secret(&env, "AGENT_ID")
+    let to_user = en_var(&env, "TO_USER").await?;
+    let agent_id: i32 = en_var(&env, "AGENT_ID")
         .await?
         .parse::<i32>()
         .map_err(|e: std::num::ParseIntError| Error::RustError(e.to_string()))?;
@@ -261,12 +262,7 @@ async fn gdt_get<T: DeserializeOwned>(
 }
 
 async fn gdt_advertiser(env: Env) -> Result<()> {
-    let token = env
-        .kv(KV_BINDING)?
-        .get("gdt_access_token")
-        .text()
-        .await?
-        .ok_or_else(|| Error::RustError(format!("missing gdt_access_token in KV {KV_BINDING}")))?;
+    let token = en_var(&env, "GDT_ACCESS_TOKEN").await?;
 
     let client = reqwest::Client::new();
     let agencies: GdtData<GdtAgency> = gdt_get(
@@ -282,10 +278,6 @@ async fn gdt_advertiser(env: Env) -> Result<()> {
     .await?;
 
     let db = env.d1(D1_BINDING)?;
-    db.prepare("CREATE TABLE IF NOT EXISTS gdt_advertiser (account_id INTEGER PRIMARY KEY, daily_budget INTEGER, agency_account_id INTEGER, system_status TEXT)")
-        .run()
-        .await?;
-
     let stmt = db.prepare("INSERT INTO gdt_advertiser (account_id, daily_budget, agency_account_id, system_status) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(account_id) DO UPDATE SET daily_budget = excluded.daily_budget, agency_account_id = excluded.agency_account_id, system_status = excluded.system_status");
 
     let fields = serde_json::json!([

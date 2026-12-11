@@ -3,15 +3,15 @@ main = "build/worker/shim.mjs"
 compatibility_date = "2026-12-01"
 
 [triggers]
-crons = ["40 0/2 * * *", "45 0 * * *", "40 7 * * *"]
+crons = ["40 0/2 * * *", "45 0 * * *", "25 8 * * *"]
 
 [[kv_namespaces]]
 binding = "EMAR_BORING"
 id = "61162a1378574f29a92a30a7d54974c2"
 
 [[d1_databases]]
-binding = "WECHAT_TOKEN_DB"
-database_name = "wechat-token-db"
+binding = "MARKETING_GDT"
+database_name = "marketing_gdt"
 database_id = "b3ecbd23-bbbe-4d1a-83e0-59759ae4e243"
 
 [build]
