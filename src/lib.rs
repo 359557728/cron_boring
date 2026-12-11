@@ -1,30 +1,32 @@
 use lunar_lite::{SolarDate, solar_to_lunar};
+use retry::delay::Exponential;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
-use time_tz::{OffsetDateTimeExt, timezones::find_by_name};
-use worker::D1Type;
+use time_tz::{ToTimezone, timezones::find_by_name};
+use wasm_bindgen::JsValue;
 use worker::*;
 
-const WECHAT_ACCESS_TOKEN_URL: &str = "https://qyapi.weixin.qq.com/cgi-bin/gettoken";
-const WECHAT_APP_MESSAGE_SEND_URL: &str = "https://qyapi.weixin.qq.com/cgi-bin/message/send";
 const D1_BINDING: &str = "WECHAT_TOKEN_DB";
-const CORP_ID: &str = "wx805fc9f4c3ee8ffa";
-const CORP_SECRET: &str = "5grOLvWwfzgixKfxHxhJs_yJhGfar262APsip_9UoL8";
-const TO_USER: &str = "101140";
-const AGENT_ID: i32 = 1000004;
+const KV_BINDING: &str = "EMAR_BORING";
+const GDT_API: &str = "https://api.e.qq.com/v3.0";
 
 const CRON_LUNAR_BIRTHDAY: &str = "45 0 * * *";
 const CRON_WECHAT_TOKEN: &str = "40 0/2 * * *";
+const CRON_GDT_ADVERTISER: &str = "40 7 * * *";
+
+const BATCH_SIZE: usize = 200;
+const PAGE_SIZE: &str = "100";
+const MAX_RETRIES: u32 = 3;
+
+const WECHAT_TOKEN_URL: &str = "https://qyapi.weixin.qq.com/cgi-bin/gettoken";
+const WECHAT_MSG_URL: &str = "https://qyapi.weixin.qq.com/cgi-bin/message/send";
 
 #[derive(Debug, Deserialize)]
 struct WechatApiRes {
     errcode: i32,
     errmsg: Option<String>,
     access_token: Option<String>,
-}
-
-fn corp_key() -> String {
-    format!("wx_corp_{CORP_ID}")
 }
 
 #[event(scheduled)]
@@ -38,8 +40,16 @@ async fn run(evt: ScheduledEvent, env: Env) -> Result<()> {
     match evt.cron().as_str() {
         CRON_LUNAR_BIRTHDAY => lunar_birthday(evt.schedule(), env).await,
         CRON_WECHAT_TOKEN => wechat_token(env).await,
+        CRON_GDT_ADVERTISER => gdt_advertiser(env).await,
         _ => Ok(()),
     }
+}
+
+async fn secret(env: &Env, name: &str) -> Result<String> {
+    let s = env
+        .secret(name)
+        .map_err(|e| Error::RustError(e.to_string()))?;
+    Ok(s.to_string())
 }
 
 async fn lunar_birthday(schedule_ms: f64, env: Env) -> Result<()> {
@@ -79,16 +89,18 @@ async fn lunar_birthday(schedule_ms: f64, env: Env) -> Result<()> {
 async fn wechat_token(env: Env) -> Result<()> {
     let db = env.d1(D1_BINDING)?;
     let client = reqwest::Client::new();
+    let corp_id = secret(&env, "CORP_ID").await?;
+    let corp_secret = secret(&env, "CORP_SECRET").await?;
 
     let res: WechatApiRes = client
-        .get(WECHAT_ACCESS_TOKEN_URL)
-        .query(&[("corpid", CORP_ID), ("corpsecret", CORP_SECRET)])
+        .get(WECHAT_TOKEN_URL)
+        .query(&[("corpid", &corp_id), ("corpsecret", &corp_secret)])
         .send()
         .await
-        .map_err(|e| Error::RustError(e.to_string()))?
+        .map_err(|e: reqwest::Error| Error::RustError(e.to_string()))?
         .json()
         .await
-        .map_err(|e| Error::RustError(e.to_string()))?;
+        .map_err(|e: reqwest::Error| Error::RustError(e.to_string()))?;
 
     if res.errcode != 0 {
         return Err(Error::RustError(format!(
@@ -100,21 +112,26 @@ async fn wechat_token(env: Env) -> Result<()> {
     let token = res
         .access_token
         .ok_or_else(|| Error::RustError("missing access token".to_string()))?;
-    let key = corp_key();
+    let key = format!("wx_corp_{corp_id}");
 
     db.prepare("INSERT OR REPLACE INTO wechat_tokens (corp_id, token) VALUES (?1, ?2)")
         .bind_refs([&D1Type::Text(&key), &D1Type::Text(&token)])?
         .run()
         .await?;
 
-    console_log!("refreshed token for {CORP_ID}");
-
+    console_log!("refreshed token for {corp_id}");
     Ok(())
 }
 
 async fn wechat_msg(env: Env, content: &str) -> Result<()> {
     let db = env.d1(D1_BINDING)?;
-    let key = corp_key();
+    let corp_id = secret(&env, "CORP_ID").await?;
+    let key = format!("wx_corp_{corp_id}");
+    let to_user = secret(&env, "TO_USER").await?;
+    let agent_id: i32 = secret(&env, "AGENT_ID")
+        .await?
+        .parse::<i32>()
+        .map_err(|e: std::num::ParseIntError| Error::RustError(e.to_string()))?;
 
     let token: String = db
         .prepare("SELECT token FROM wechat_tokens WHERE corp_id = ?1")
@@ -125,23 +142,24 @@ async fn wechat_msg(env: Env, content: &str) -> Result<()> {
 
     let client = reqwest::Client::new();
     let res = client
-        .post(WECHAT_APP_MESSAGE_SEND_URL)
+        .post(WECHAT_MSG_URL)
         .query(&[("access_token", &token)])
         .json(&serde_json::json!({
-            "touser": TO_USER,
+            "touser": to_user,
             "msgtype": "text",
-            "agentid": AGENT_ID,
+            "agentid": agent_id,
             "safe": 1,
             "text": { "content": content },
         }))
         .send()
         .await
-        .map_err(|e| Error::RustError(format!("wechat message request failed: {e}")))?;
+        .map_err(|e: reqwest::Error| {
+            Error::RustError(format!("wechat message request failed: {e}"))
+        })?;
 
-    let parsed: WechatApiRes = res
-        .json()
-        .await
-        .map_err(|e| Error::RustError(format!("wechat message parse failed: {e}")))?;
+    let parsed: WechatApiRes = res.json().await.map_err(|e: reqwest::Error| {
+        Error::RustError(format!("wechat message parse failed: {e}"))
+    })?;
 
     if parsed.errcode != 0 {
         return Err(Error::RustError(format!(
@@ -151,6 +169,178 @@ async fn wechat_msg(env: Env, content: &str) -> Result<()> {
     }
 
     console_log!("wechat message result: {parsed:?}");
+    Ok(())
+}
 
+#[derive(Deserialize)]
+struct GdtCursor {
+    has_more: bool,
+    cursor: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct GdtAgency {
+    account_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct GdtAdv {
+    account_id: Option<i64>,
+    daily_budget: Option<i64>,
+    agency_account_id: Option<i64>,
+    system_status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GdtRes<T> {
+    code: Option<i64>,
+    message: Option<String>,
+    message_cn: Option<String>,
+    data: T,
+}
+
+#[derive(Deserialize)]
+struct GdtData<T> {
+    list: Option<Vec<T>>,
+    cursor_page_info: Option<GdtCursor>,
+}
+
+async fn gdt_get<T: DeserializeOwned>(
+    client: &reqwest::Client,
+    token: &str,
+    path: &str,
+    base: Vec<(&'static str, String)>,
+) -> Result<T> {
+    let mut delays = Exponential::from_millis(1000).take(2);
+    let mut last = String::new();
+
+    for _ in 0..MAX_RETRIES {
+        let mut buf = [0u8; 16];
+        getrandom::fill(&mut buf).map_err(|e| e.to_string())?;
+        let now = Date::now().as_millis();
+        let mut query = vec![
+            ("access_token", token.to_owned()),
+            ("timestamp", (now / 1000).to_string()),
+            ("nonce", format!("{:032x}", u128::from_be_bytes(buf))),
+        ];
+        query.extend(base.iter().cloned());
+
+        let res = client
+            .get(format!("{GDT_API}{path}"))
+            .query(&query)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if !res.status().is_success() {
+            last = format!(
+                "http {}: {}",
+                res.status(),
+                res.text().await.unwrap_or_default()
+            );
+        } else {
+            let data: GdtRes<T> = res.json().await.map_err(|e| e.to_string())?;
+            if data.code.unwrap_or(-1) == 0 {
+                return Ok(data.data);
+            }
+            let msg = [data.message, data.message_cn]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            last = format!("code {:?}: {msg}", data.code.unwrap_or(-1));
+        }
+
+        if let Some(delay) = delays.next() {
+            Delay::from(delay).await;
+        }
+    }
+
+    Err(Error::RustError(format!("gdt api failed: {last}")))
+}
+
+async fn gdt_advertiser(env: Env) -> Result<()> {
+    let token = env
+        .kv(KV_BINDING)?
+        .get("gdt_access_token")
+        .text()
+        .await?
+        .ok_or_else(|| Error::RustError(format!("missing gdt_access_token in KV {KV_BINDING}")))?;
+
+    let client = reqwest::Client::new();
+    let agencies: GdtData<GdtAgency> = gdt_get(
+        &client,
+        &token,
+        "/agency/get",
+        vec![
+            ("fields", serde_json::json!(["account_id"]).to_string()),
+            ("page", "1".to_owned()),
+            ("page_size", PAGE_SIZE.to_owned()),
+        ],
+    )
+    .await?;
+
+    let db = env.d1(D1_BINDING)?;
+    db.prepare("CREATE TABLE IF NOT EXISTS gdt_advertiser (account_id INTEGER PRIMARY KEY, daily_budget INTEGER, agency_account_id INTEGER, system_status TEXT)")
+        .run()
+        .await?;
+
+    let stmt = db.prepare("INSERT INTO gdt_advertiser (account_id, daily_budget, agency_account_id, system_status) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(account_id) DO UPDATE SET daily_budget = excluded.daily_budget, agency_account_id = excluded.agency_account_id, system_status = excluded.system_status");
+
+    let fields = serde_json::json!([
+        "account_id",
+        "daily_budget",
+        "agency_account_id",
+        "system_status"
+    ])
+    .to_string();
+    let mut total = 0usize;
+    let mut batch = Vec::new();
+
+    for agency in agencies.list.unwrap_or_default() {
+        let mut cursor: Option<i64> = None;
+        loop {
+            let mut query = vec![
+                ("fields", fields.clone()),
+                ("pagination_mode", "PAGINATION_MODE_CURSOR".to_owned()),
+                ("page_size", PAGE_SIZE.to_owned()),
+            ];
+            if let Some(id) = agency.account_id {
+                query.push(("agency_id", id.to_string()));
+            }
+            if let Some(c) = cursor {
+                query.push(("cursor", c.to_string()));
+            }
+
+            let page: GdtData<GdtAdv> = gdt_get(&client, &token, "/advertiser/get", query).await?;
+
+            for r in page.list.unwrap_or_default() {
+                if let Some(id) = r.account_id {
+                    let values: Vec<JsValue> = vec![
+                        JsValue::from_f64(id as f64),
+                        JsValue::from_f64(r.daily_budget.unwrap_or(0) as f64),
+                        JsValue::from_f64(r.agency_account_id.unwrap_or(0) as f64),
+                        JsValue::from_str(r.system_status.as_deref().unwrap_or("")),
+                    ];
+                    batch.push(stmt.clone().bind(&values)?);
+                    total += 1;
+                    if batch.len() == BATCH_SIZE {
+                        db.batch(std::mem::take(&mut batch)).await?;
+                    }
+                }
+            }
+
+            match page.cursor_page_info {
+                Some(c) if c.has_more => cursor = c.cursor,
+                _ => break,
+            }
+        }
+    }
+
+    if !batch.is_empty() {
+        db.batch(batch).await?;
+    }
+    console_log!("synced {total} advertisers");
     Ok(())
 }

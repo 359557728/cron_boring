@@ -14,6 +14,8 @@ time-tz = "*"
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 reqwest = { version = "*", features = ["json", "query"], default-features = false }
+getrandom = { version = "*", features = ["wasm_js"] }
+retry = { version = "*", default-features = false }
 
 [profile.dev]
 opt-level = "z"
