@@ -10,6 +10,7 @@ fn birthday(month: u8, day: u8) -> Option<&'static str> {
     match (month, day) {
         (9, 29) => Some("老婆的生日"),
         (10, 3) => Some("我的生日"),
+        (10, 16) => Some("结婚纪念日"),
         _ => None,
     }
 }
