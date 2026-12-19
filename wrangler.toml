@@ -1,0 +1,37 @@
+name = "cron_boring"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["20 0/2 * * *", "45 0 * * *", "10 1 * * 1,3,5,0"]
+
+[[kv_namespaces]]
+binding = "EMAR_BORING"
+id = "61162a1378574f29a92a30a7d54974c2"
+
+[[d1_databases]]
+binding = "MARKETING_GDT"
+database_name = "marketing-gdt"
+database_id = "41b28215-753b-43b4-a6cf-d90fd599bc4b"
+
+[build]
+command = "cargo install -q worker-build && worker-build --release"
+
+[placement]
+mode = "smart"
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[[queues.producers]]
+binding = "GDT_ADVERTISER_QUEUE"
+queue = "gdt-advertiser"
+
+[[queues.consumers]]
+queue = "gdt-advertiser"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 3
+max_concurrency = 1
+
